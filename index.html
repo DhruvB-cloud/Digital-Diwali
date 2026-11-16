@@ -108,6 +108,9 @@
     width .65s cubic-bezier(.2,.9,.25,1),height .65s cubic-bezier(.2,.9,.25,1),opacity .5s;pointer-events:none} /* Smooth move + resize */
   .staged svg{width:100%;height:100%;display:block;filter:drop-shadow(0 0 14px rgba(255,170,60,.3))} /* Fill the box and glow warmly */
   .staged.gone{opacity:0} /* Fade-out when the cracker is used up */
+  .shade{mix-blend-mode:soft-light;pointer-events:none} /* Shading layer: darkens the edges and adds a shine, so flat drawings look like round paper tubes */
+  .shade *{fill:url(#ddCyl)!important;stroke:none!important} /* Every shape in the shading layer is filled with the round-tube gradient */
+  .shade [fill="none"],.shade text,.shade .fuse-tip{display:none} /* Leave out fuse wires, outlines and label text (they shouldn't get a shine) */
   .staged.lit svg{animation:jit .08s linear infinite} /* Tiny shiver while the fuse is burning */
   @keyframes jit{50%{transform:translateX(1px)}} /* Shiver movement */
 
@@ -382,6 +385,7 @@ const world = $('#world'), skyC = $('#sky'), fxC = $('#fx'), haze = $('#haze'); 
 const sky = skyC.getContext('2d'), fx = fxC.getContext('2d'); // Drawing tools for the sky and fireworks canvases
 const bgC = document.createElement('canvas'), bg = bgC.getContext('2d'); // Hidden canvas that stores the pre-drawn Milky Way
 let W = 0, H = 0, DPR = 1; // Screen width, height and pixel density (filled in by resize())
+let groundY = Infinity, wind = 0, simT = 0; // Floor height in pixels (sparks bounce and paper lands there), breeze strength, and time used to vary the breeze
 
 /* =====================================================================
    SECTION 3 — SOUND (all sounds are generated in code, no files needed)
@@ -583,6 +587,7 @@ function resize() { // Runs at start and whenever the window size changes
       h: warm ? rand(25, 50) : rand(200, 230), sat: warm ? 70 : rand(30, 80), l: warm ? 85 : rand(82, 96) }; // Colour: blue-white or warm
   }); // End of star creation
   document.documentElement.style.setProperty('--trayh', ($('#tray').offsetHeight || 130) + 'px'); // Tell CSS how tall the tray is
+  groundY = H - ($('#tray').offsetHeight || 130) - 6; // The floor is where crackers stand: just above the tray
   updateArrows(); // Refresh the tray arrows
   if (staged && staged.ready) placeStaged(false); // Re-centre the chosen cracker after a resize
 } // End of resize
@@ -590,7 +595,20 @@ function resize() { // Runs at start and whenever the window size changes
 /* =====================================================================
    SECTION 5 — BUILD THE TRAY FROM THE CRACKER LIST
    ===================================================================== */
-const svgFor = c => `<svg viewBox="0 0 60 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${c.art.join('')}</svg>`; // Wraps a cracker's art lines into a full SVG picture
+document.body.insertAdjacentHTML('beforeend', // Add ONE hidden SVG holding the shared shading gradient and paper-grain filter
+  '<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>' + // Invisible: it only stores definitions
+  '<linearGradient id="ddCyl" x1="0" x2="1" y1="0" y2="0">' + // Left-to-right shading across each shape
+  '<stop offset="0" stop-color="#000" stop-opacity=".75"/><stop offset=".2" stop-color="#000" stop-opacity=".15"/>' + // Dark left edge (the side facing away from the light)
+  '<stop offset=".36" stop-color="#fff" stop-opacity=".7"/><stop offset=".5" stop-color="#fff" stop-opacity=".05"/>' + // Bright shine a third of the way across
+  '<stop offset=".82" stop-color="#000" stop-opacity=".3"/><stop offset="1" stop-color="#000" stop-opacity=".85"/></linearGradient>' + // Darker right edge
+  '<filter id="ddGrain" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency="1.4" numOctaves="2" seed="7"/>' + // Fine random noise, like paper fibres
+  '<feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 .22 0"/>' + // Turn the noise into faint dark specks
+  '<feComposite in2="SourceGraphic" operator="in"/><feBlend in2="SourceGraphic" mode="multiply"/></filter>' + // Keep specks only on the cracker, then mix them in
+  '<filter id="ddSoft"><feGaussianBlur stdDeviation="2.5"/></filter></defs></svg>'); // Blur used for the ground shadow
+const svgFor = c => `<svg viewBox="0 0 60 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">` + // Start of a cracker picture
+  `<ellipse cx="30" cy="118" rx="24" ry="3.2" fill="#000" opacity=".55" filter="url(#ddSoft)"/>` + // Soft shadow on the ground under it
+  `<g filter="url(#ddGrain)">${c.art.join('')}</g>` + // The cracker itself, with paper grain
+  `<g class="shade">${c.art.join('')}</g></svg>`; // The same shapes again as a shading layer (makes it look round, not flat)
 const tray = $('#tray'); // The bottom row element
 for (const c of CRACKERS) { // Make one button for every cracker in the list
   const b = document.createElement('button'); // New button
@@ -712,13 +730,24 @@ function spark(x, y, vx, vy, o = {}) { // Creates one spark (or smoke puff)
   if (parts.length > maxParts) return; // Too many already: skip
   if (lite && (o.kind ?? 'spark') !== 'smoke' && Math.random() < 0.45) return; // In lite mode, drop about half of the sparks
   const life = o.life ?? 1; // How many seconds it lives
-  parts.push({ x, y, px: x, py: y, vx, vy, life, max: life, h: o.h ?? 40, l: o.l ?? 60, s: o.s ?? 1.6, // Position, previous position, speed, life, colour, size
-    g: o.g ?? 0.06, d: o.d ?? 0.985, tw: o.tw ?? false, split: o.split ?? 0, kind: o.kind ?? 'spark' }); // Gravity, air drag, flicker, splits in two, type
+  parts.push({ x, y, px: x, py: y, bx: x, by: y, vx, vy, life, max: life, // bx/by = where it was born (streaks never reach back past it) h: o.h ?? 40, l: o.l ?? 60, s: o.s ?? 1.6, // Position, previous position, speed, life, colour, size
+    g: o.g ?? 0.06, d: o.d ?? 0.985, tw: o.tw ?? false, split: o.split ?? 0, kind: o.kind ?? 'spark', // Gravity, air drag, flicker, splits in two, type
+    hot: o.hot ?? ((o.h ?? 40) >= 8 && (o.h ?? 40) <= 55) }); // Gold/orange sparks are burning metal: they start white-hot and cool to deep orange
 } // End of spark
 function smoke(x, y, n = 1, big = 1) { // Creates grey smoke puffs
   for (let i = 0; i < n; i++) spark(x + rand(-8, 8), y + rand(-8, 8), rand(-0.6, 0.6), rand(-1.1, -0.2), // Slightly random start, drifts upward
     { kind: 'smoke', life: rand(2.5, 4.5), s: rand(14, 26) * big, g: -0.004, d: 0.99 }); // Long-lived and big
 } // End of smoke
+function paper(x, y, n, pow = 1) { // Throws torn paper scraps from a bang; they tumble and flutter down like real paper
+  for (let i = 0; i < n; i++) { // Make each scrap
+    if (parts.length > maxParts) return; // Respect the spark limit
+    const a = Math.random() * 6.283, v = rand(2, 9) * pow; // Random direction and speed
+    parts.push({ kind: 'paper', x, y, px: x, py: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 4 * pow, // Position, previous position, speed (thrown upward a little)
+      life: rand(3, 5), max: 5, g: 0.12, d: 0.93, // Lives 3-5 s; strong air drag so it floats instead of dropping like a stone
+      w: rand(3, 7), hgt: rand(2, 5), rot: rand(0, 6.283), vr: rand(-12, 12), ph: rand(0, 6.283), // Scrap size, spin angle, spin speed, flutter phase
+      col: pick(['#c0392b', '#c0392b', '#a8321f', '#e8c37a', '#3a2a22']), ember: Math.random() < 0.3 }); // Mostly red paper, some inner paper, some charred; 30% have a glowing edge
+  } // End of scrap loop
+} // End of paper
 let lastFlash = 0, lastShake = 0; // When the last flash / shake happened (to limit how often they repeat)
 function glow(x, y, r, h, a = 1, decay = 2.4) { lights.push({ x, y, r, h, a: calm ? a * 0.45 : a, decay }); } // Adds a soft glowing light that fades (dimmer in calm mode)
 function ring(x, y, v = 900) { lights.push({ x, y, r: 8, vr: v, a: 1, decay: 2.2, ring: true }); } // Adds an expanding shockwave ring
@@ -740,6 +769,9 @@ function shake(big = true) { // Shakes the screen (big or small), but not in cal
 function pollute(n) { added = Math.min(400, added + n); } // Adds AQI points (limit 400)
 function updateParts(dt) { // Moves all sparks and lights forward in time
   const k = dt * 60; // Time scale: 1 at 60 frames per second
+  simT += dt; wind = Math.sin(simT * 0.13) * 0.35 + Math.sin(simT * 0.047) * 0.2; // A gentle breeze that slowly changes strength and direction
+  const cb = staged && staged.el.style.opacity !== '0' ? staged.el.getBoundingClientRect() : null; // The cracker's box on screen (null when there's no cracker, or it has flown/blown away)
+  const cx0 = cb ? cb.left + cb.width * 0.2 : 0, cx1 = cb ? cb.right - cb.width * 0.2 : 0, cy0 = cb ? cb.top + cb.height * 0.4 : 0; // Its solid body: the middle 60% of its width, from 40% down (skips the fuse and the empty top of the picture)
   for (let i = parts.length - 1; i >= 0; i--) { // Loop backwards so removing is safe
     const p = parts[i]; // Current spark
     p.life -= dt; // It gets older
@@ -753,6 +785,15 @@ function updateParts(dt) { // Moves all sparks and lights forward in time
     p.px = p.x; p.py = p.y; // Remember old position (used to draw a trail)
     p.vx *= dk; p.vy = p.vy * dk + p.g * k; // Slow down and fall with gravity
     p.x += p.vx * k; p.y += p.vy * k; // Move
+    if (p.kind === 'smoke') p.vx += (wind - p.vx) * 0.01 * k; // Smoke slowly drifts with the breeze
+    if (p.kind === 'paper') { // Paper scraps
+      p.rot += p.vr * dt; p.vx += (Math.sin(simT * 7 + p.ph) * 0.18 + (wind - p.vx) * 0.02) * k; // Spin, flutter side to side, and drift with the breeze
+      if (p.y > groundY) { p.y = groundY; p.vy = 0; p.vx *= Math.pow(0.8, k); p.vr *= Math.pow(0.7, k); } // Landed: lie on the floor and stop spinning
+    } else if (cb && p.kind === 'spark' && p.vy > 0 && p.x > cx0 && p.x < cx1 && p.y > cy0 && p.y < cb.bottom) { // A falling spark landed on the cracker itself
+      p.life = 0; // It goes out on the casing instead of being drawn in front of it
+    } else if (p.kind === 'spark' && p.g > 0.08 && p.y > groundY && p.vy > 0) { // A heavy spark hit the floor
+      p.y = groundY; p.vy *= -rand(0.2, 0.4); p.vx = p.vx * 0.6 + rand(-1.2, 1.2); p.life *= 0.7; // Bounce up a little, skitter sideways, and burn out sooner
+    } // End of floor check
   } // End of particle loop
   for (let i = lights.length - 1; i >= 0; i--) { // Loop through glows and rings
     const l = lights[i]; l.a -= l.decay * dt; // Fade out
@@ -774,6 +815,13 @@ function drawParts() { // Paints all sparks, smoke and lights
     const rr = p.s * (1 + (1 - r) * 2.2) * 1.7; // Puff radius: grows as it ages
     fx.globalAlpha = r * 0.3; fx.drawImage(smokeSprite, p.x - rr, p.y - rr, rr * 2, rr * 2); // A soft, feathered grey puff that fades out
   } fx.globalAlpha = 1; // End of smoke loop; restore full opacity
+  for (const p of parts) { // Paper scraps (normal drawing, they don't glow)
+    if (p.kind !== 'paper') continue; // Skip everything else
+    fx.globalAlpha = Math.min(1, p.life / 0.8); // Fade out in the last moment
+    fx.save(); fx.translate(p.x, p.y); fx.rotate(p.rot); fx.scale(1, Math.cos(p.rot * 1.7) || 0.05); // Move to the scrap, turn it, and squash it as it flips over
+    fx.fillStyle = p.col; fx.fillRect(-p.w / 2, -p.hgt / 2, p.w, p.hgt); // Draw the scrap
+    fx.restore(); // Undo the move/turn/squash
+  } fx.globalAlpha = 1; // End of paper loop; restore full opacity
   fx.globalCompositeOperation = 'lighter'; // Additive mixing makes sparks glow
   fx.lineCap = 'round'; // Rounded line ends
   for (const l of lights) { // Draw glows and rings
@@ -792,10 +840,19 @@ function drawParts() { // Paints all sparks, smoke and lights
     const r = p.life / p.max; // Remaining life
     let a = Math.min(1, r * 1.6); // Brightness fades near the end
     if (p.tw && Math.random() < 0.3) a *= 0.25; // Twinkling sparks randomly dim
-    fx.strokeStyle = `hsla(${p.h},100%,${p.l + r * 25}%,${a.toFixed(3)})`; // Colour: whiter when fresh
+    const hue = p.hot ? 16 + 34 * r : p.h; // Hot metal sparks shift from yellow to deep orange as they cool
+    const light = p.hot ? 40 + 52 * r * r : p.l + r * 25; // ...and from almost white to dim (coloured sparks just get a little whiter when fresh)
+    fx.strokeStyle = `hsla(${hue},100%,${light}%,${a.toFixed(3)})`; // Set the spark colour
     fx.lineWidth = p.s * (0.5 + r * 0.7); // Thinner as it dies
-    fx.beginPath(); fx.moveTo(p.px, p.py); fx.lineTo(p.x + 0.01, p.y); fx.stroke(); // Draw a short streak from old to new position
+    const step = Math.hypot(p.x - p.px, p.y - p.py) || 1, flown = Math.hypot(p.x - p.bx, p.y - p.by); // Distance moved this frame, and since it was born
+    const tail = Math.min(2.4, flown / step); // Streak length in frames: 2.4, but never longer than the path it has really flown (so new sparks don't streak back into the nozzle)
+    fx.beginPath(); fx.moveTo(p.x - (p.x - p.px) * tail, p.y - (p.y - p.py) * tail); fx.lineTo(p.x + 0.01, p.y); fx.stroke(); // Streak behind the spark: faster sparks leave longer streaks, like the eye sees them
   } // End of spark loop
+  for (const p of parts) { // Glowing edges on burning paper scraps
+    if (p.kind !== 'paper' || !p.ember || p.life < 1) continue; // Only scraps that are still smouldering
+    fx.fillStyle = `rgba(255,${120 + (Math.random() * 60 | 0)},40,${Math.min(0.9, (p.life - 1) / 2)})`; // Flickering orange
+    fx.fillRect(p.x - 1, p.y - 1, 2, 2); // A tiny glowing dot
+  } // End of ember loop
   fx.globalCompositeOperation = 'source-over'; // Reset drawing mode
 } // End of drawParts
 
@@ -922,8 +979,7 @@ const PRESETS = { // The collection of behaviours
     glow(C.x, C.y, 380 * p, 35, 1.2, 1.6); ring(C.x, C.y, 1100 * p); // Light and shockwave
     for (let i = 0; i < 170 * p; i++) { const a = Math.random() * 6.283, v = rand(1.5, 14) * p; // Fast sparks in all directions
       spark(C.x, C.y, Math.cos(a) * v, Math.sin(a) * v - 2, { life: rand(0.35, 1.2), h: rand(8, 50), g: 0.15, d: 0.95, s: rand(1.4, 3) }); } // Orange-yellow debris
-    for (let i = 0; i < 24 * p; i++) { const a = Math.random() * 6.283, v = rand(2, 8) * p; // Paper bits
-      spark(C.x, C.y, Math.cos(a) * v, Math.sin(a) * v - 3, { life: rand(1, 1.8), h: 5, l: 45, s: 3.4, g: 0.2, d: 0.96, tw: true }); } // Red flying scraps
+    paper(C.x, C.y, Math.round(45 * p) + 6, 0.6 + p * 0.5); // Torn paper scraps that flutter down
     smoke(C.x, C.y, 16 * p, 1.8 * p + 0.3); crackle(18, 0.8, 0.4 * p); // Smoke and crackle
     pollute(c.pollution); // Add AQI
     setTimeout(() => finish(), 900); // Finish after a moment
@@ -1004,6 +1060,7 @@ const PRESETS = { // The collection of behaviours
         for (let j = 0; j < (last ? 300 : 90); j++) { const a = Math.random() * 6.283, v = rand(2, last ? 20 : 11); // Many more, much faster sparks
           spark(p.x, p.y, Math.cos(a) * v, Math.sin(a) * v - 1, { life: rand(0.4, last ? 1.2 : 0.9), h: rand(5, 48), g: 0.14, d: 0.95, s: 2.2 }); } // Orange sparks
         smoke(p.x, p.y, last ? 10 : 2, last ? 1.6 : 0.7); // Smoke
+        paper(p.x, p.y, last ? 25 : 5, last ? 1 : 0.6); // Shreds of the cracker's paper
         pollute(c.pollution / total); // Add AQI
         wait = rand(0.2, 0.4); if (last) endT = 1.2; // Pause before the next bang; after the last one, let it tumble for a bit
       } // End of explosion
